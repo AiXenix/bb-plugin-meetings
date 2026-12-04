@@ -203,10 +203,30 @@ class PureFunctionTests(unittest.TestCase):
                             {"t": 12_000, "speakers": ["B"], "src": "t", "lagMs": 0},
                             {"t": 12_500, "speakers": ["A"], "src": "t", "lagMs": 0}])
         self.assertEqual(tr.ui_split_offsets(tl, rec, 10 * SR, x), [])
-        # Pieces shorter than 1.2 s are never cut off.
-        tl = timeline_from([{"t": 10_000, "speakers": ["A"], "src": "t", "lagMs": 0},
-                            {"t": 15_500, "speakers": ["B"], "src": "t", "lagMs": 0}])
-        self.assertEqual(tr.ui_split_offsets(tl, rec, 10 * SR, x), [])
+
+    def test_ui_split_keeps_a_short_turn_before_a_stable_new_speaker(self):
+        # In the daily, the old speaker's indicator lasted only 215 ms before
+        # the next speaker's stable indicator. That is a real turn hand-off,
+        # not a flicker (unlike the A -> B -> A case above).
+        rng = np.random.default_rng(12)
+        x = rng.normal(0, 0.1, int(1.815 * SR)).astype(np.float32)
+        tl = timeline_from([{"t": 10_000, "speakers": ["Андрей"], "src": "track", "lagMs": 0},
+                            {"t": 10_215, "speakers": ["Владислав"], "src": "track", "lagMs": 0}])
+        cuts = tr.ui_split_offsets(tl, 0.0, 10 * SR, x)
+        self.assertEqual(len(cuts), 1)
+        self.assertTrue(0.16 * SR <= cuts[0] <= 0.30 * SR, cuts)
+
+    def test_ui_split_keeps_short_interjection_when_following_turn_is_stable(self):
+        # Telemost can show a speaker for ~0.53 s (Oльга) before switching to
+        # another stable speaker (Андрей). Do not absorb the first speaker into
+        # the second merely because it is shorter than the old 1.2 s threshold.
+        rng = np.random.default_rng(13)
+        x = rng.normal(0, 0.1, int(2.5 * SR)).astype(np.float32)
+        tl = timeline_from([{"t": 10_000, "speakers": ["Ольга"], "src": "track", "lagMs": 0},
+                            {"t": 10_532, "speakers": ["Андрей"], "src": "track", "lagMs": 0}])
+        cuts = tr.ui_split_offsets(tl, 0.0, 10 * SR, x)
+        self.assertEqual(len(cuts), 1)
+        self.assertTrue(0.45 * SR <= cuts[0] <= 0.65 * SR, cuts)
 
     def test_handover_turn_starts_when_the_new_speaker_lights_up(self):
         # Real case (mock meeting, track signal): A's track stays loud ~0.4 s after
@@ -251,6 +271,12 @@ class PureFunctionTests(unittest.TestCase):
         # B (0.5 s) folds into A; C (0.3 s) into its longer neighbour B.
         self.assertEqual(tr.merge_short_runs(runs, 1.2), [["A", 0, 8], ["B", 8, 12]])
 
+    def test_merge_ui_flicker_but_keep_a_real_short_turn(self):
+        runs = [["Андрей", 0.0, 0.068], ["Юлия", 0.068, 0.508],
+                ["Андрей", 0.508, 2.935], ["Юлия", 2.935, 2.962]]
+        self.assertEqual(tr.merge_short_ui_runs(runs),
+                         [["Юлия", 0.0, 0.508], ["Андрей", 0.508, 2.962]])
+
     def test_hard_cut(self):
         rng = np.random.default_rng(1)
         x = rng.normal(0, 0.1, 47 * SR).astype(np.float32)
@@ -294,19 +320,111 @@ class PureFunctionTests(unittest.TestCase):
         self.assertEqual(out[1], ("ui:Анна", "Анна", "mixed"))  # weak UI, cluster 0 is Анна
         self.assertEqual(out[2], ("ui:Анна", "Анна", "mixed"))
         self.assertEqual(out[3], ("ui:Олег", "Олег", "ui"))
-        self.assertEqual(out[4], ("spk:1", "Спикер 1", "acoustic"))  # cluster 2 has no UI votes
-        self.assertEqual(out[5], ("spk:1", "Спикер 1", "acoustic"))  # no embedding: inherits cluster 2
-        self.assertEqual(out[6], ("spk:2", "Спикер 2", "acoustic"))
-        # Impure cluster: per-segment UI wins.
+        self.assertEqual(out[4], ("unknown", "Неизвестный", "none"))  # unsupported cluster with UI available
+        self.assertEqual(out[5], ("unknown", "Неизвестный", "none"))  # no embedding: inherits unsupported cluster
+        self.assertEqual(out[6], ("unknown", "Неизвестный", "none"))
+        # An impure cluster does not resolve a per-segment 50/50 UI tie.
         covs = [{"A": 1.0}, {"B": 1.0}, {"A": 0.5}]
         out = tr.decide_speakers(segs[:3], covs, [0, 0, 0], "ui+acoustic")
-        self.assertEqual([o[0] for o in out], ["ui:A", "ui:B", "ui:A"])
-        self.assertEqual(out[2][2], "ui")
+        self.assertEqual([o[0] for o in out], ["ui:A", "ui:B", "unknown"])
+        self.assertEqual(out[2][2], "none")
         # Modes.
         self.assertEqual(tr.decide_speakers(segs[:2], [{"A": 0.3}, {}], [None, None], "ui"),
                          [("ui:A", "A", "ui"), ("unknown", "Неизвестный", "none")])
         self.assertEqual([o[0] for o in tr.decide_speakers(segs[:3], [{"A": 1}] * 3, [5, 2, None], "acoustic")],
                          ["spk:1", "spk:2", "spk:2"])
+        self.assertEqual([o[0] for o in tr.decide_speakers(segs[:2], [{}, {}], [5, 2], "ui+acoustic")],
+                         ["spk:1", "spk:2"])
+
+    def test_hybrid_bridges_a_short_ui_ambiguity_between_confident_turns(self):
+        segs = [
+            {"start": 10.0, "end": 13.0},
+            {"start": 13.0, "end": 14.9},
+            {"start": 14.9, "end": 18.0},
+        ]
+        out = tr.decide_speakers(
+            segs,
+            [{"Вадим": 0.99}, {"Вадим": 0.56, "Елизавета": 0.44}, {"Вадим": 0.96}],
+            [0, 1, 0],
+            "ui+acoustic",
+        )
+        self.assertEqual(out[1], ("ui:Вадим", "Вадим", "mixed"))
+
+    def test_hybrid_bridges_a_short_fragment_between_same_resolved_voice(self):
+        segs = [
+            {"start": 0.0, "end": 3.0},
+            {"start": 3.0, "end": 4.5},
+            {"start": 7.49, "end": 8.69},
+            {"start": 8.69, "end": 10.0},
+            {"start": 10.0, "end": 13.0},
+        ]
+        out = tr.decide_speakers(
+            segs,
+            [{"Юлия": 1.0}, {}, {}, {}, {"Юлия": 1.0}],
+            [0, 0, 1, 0, 0],
+            "ui+acoustic",
+        )
+        self.assertEqual(out[2], ("ui:Юлия", "Юлия", "mixed"))
+
+    def test_hybrid_uses_a_clear_ui_majority_to_name_its_voice_cluster(self):
+        segs = [{"start": 0.0, "end": 4.4}]
+        out = tr.decide_speakers(
+            segs,
+            [{"Елизавета": 0.556, "Вадим": 0.444}],
+            [7],
+            "ui+acoustic",
+        )
+        self.assertEqual(out[0], ("ui:Елизавета", "Елизавета", "mixed"))
+
+    def test_hybrid_uses_meeting_local_voice_prototype_for_ambiguous_ui(self):
+        segs = [{"start": 0.0, "end": 2.0}, {"start": 3.0, "end": 4.5}]
+        out = tr.decide_speakers(
+            segs,
+            [{"Юлия": 0.9, "Анна": 0.1}, {"Юлия": 0.53, "Елизавета": 0.47}],
+            [0, 1],
+            "ui+acoustic",
+            speaker_similarities=[{"Юлия": 0.99}, {"Юлия": 0.68, "Елизавета": 0.39}],
+        )
+        self.assertEqual(out[1], ("ui:Юлия", "Юлия", "mixed"))
+
+    def test_hybrid_bridges_unknown_fragment_using_voice_prototype_on_one_side(self):
+        segs = [{"start": 0.0, "end": 3.0}, {"start": 3.0, "end": 4.2},
+                {"start": 4.2, "end": 5.5}]
+        out = tr.decide_speakers(
+            segs,
+            [{"Юлия": 1.0}, {}, {"Юлия": 0.53, "Елизавета": 0.47}],
+            [0, 1, 2],
+            "ui+acoustic",
+            speaker_similarities=[{"Юлия": 0.98}, {}, {"Юлия": 0.67, "Елизавета": 0.36}],
+        )
+        self.assertEqual(out[1], ("ui:Юлия", "Юлия", "mixed"))
+
+    def test_hybrid_keeps_a_short_same_voice_continuation_after_a_long_turn(self):
+        segs = [{"start": 0.0, "end": 12.0}, {"start": 12.0, "end": 13.4},
+                {"start": 19.0, "end": 20.0}]
+        out = tr.decide_speakers(
+            segs,
+            [{"Андрей": 1.0}, {}, {"Анастасия": 1.0}],
+            [0, 1, 2],
+            "ui+acoustic",
+            speaker_similarities=[{"Андрей": 0.96}, {"Андрей": 0.38, "Юлия": 0.34},
+                                  {"Анастасия": 0.98}],
+        )
+        self.assertEqual(out[1], ("ui:Андрей", "Андрей", "mixed"))
+
+    def test_hybrid_uses_one_unknown_for_unresolved_singleton_clusters(self):
+        segs = [
+            {"start": 0.0, "end": 3.0},
+            {"start": 4.0, "end": 5.5},
+            {"start": 6.0, "end": 9.0},
+        ]
+        out = tr.decide_speakers(
+            segs,
+            [{"A": 1.0}, {"A": 0.5, "B": 0.5}, {"B": 1.0}],
+            [0, 1, 2],
+            "ui+acoustic",
+        )
+        self.assertEqual(out[1], ("unknown", "Неизвестный", "none"))
 
     def test_render(self):
         a = {"speakerKey": "ui:A", "speaker": "A*", "source": "ui"}
