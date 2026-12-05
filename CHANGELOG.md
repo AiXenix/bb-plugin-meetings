@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2 — 2026-12-04
+
+- **More reliable speaker attribution.** Preserve short but clearly signalled Telemost turns when splitting a long VAD segment; fuse stronger active-speaker evidence with meeting-local voice anchors; bridge brief ambiguous/unknown fragments only when neighboring identity or voice evidence agrees. When a segment cannot be linked to a known participant, keep it unresolved rather than inventing a new participant.
+- Add regression coverage for short hand-offs, UI flicker, overlapping speaker indicators, same-meeting voice prototypes, and conservative handling of unresolved fragments.
+
 ## 0.3.1 — 2026-10-27
 
 - **Deaf-bot guard.** When the meeting shows people speaking but the bot records digital silence (seen on Zoom on 2026-10-27: computer audio "connected", indicators busy, recording and every WebRTC track exactly zero), the bot notices within ~45 s and recovers by itself: it rejoins the meeting audio twice (Zoom: default speaker, "Leave Computer Audio", Join Audio), then reloads the meeting page and joins again, waiting room included, while ffmpeg keeps recording. Still deaf: a warning «Бот не слышит участников встречи…» with what was tried shows on the live card and the detail page, the requesting thread gets one message, and the audio rejoin repeats every 3 min. The warning clears when sound returns. Silent meetings, sticky indicators (screen share) and a lone bot never trigger it. Every decision is in `events.jsonl`; tuning via `speakerSelectors.deafGuard`.

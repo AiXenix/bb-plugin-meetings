@@ -316,8 +316,11 @@ UI-only speakers.
      moment (the previous speaker's indicator stays lit a few hundred ms after a
      hand-over); the cut is searched in [-0.6 s, +0.3 s] around the change. Convert events to audio time with
      `state.json.recordingStartedAt`.
-  2. If the dominant UI speaker changes inside the segment and both parts are
-     ≥ 1.2 s, split there (at the lowest-energy 10 ms frame within ±0.3 s).
+  2. If a clear UI speaker change occurs, split there. Keep brief turns down
+     to 160 ms when a distinct speaker remains active; fold a short A→B→A
+     indicator flicker back into A. For short turns, search narrowly before
+     the indicator change (indicators tend to lag) instead of shifting words
+     across the boundary; longer turns keep the wider quiet-frame search.
      In `acoustic` mode, and in `ui+acoustic` when the UI is not confident
      (< 60 %), also split at voice changes (TitaNet on 1.5 s windows, 0.5 s
      hop, cut where similarity drops below 0.3).
@@ -333,11 +336,19 @@ UI-only speakers.
 * It exits live mode when the bot is in a terminal phase (or its pid is dead)
   and `audio.pcm` stopped growing for 3 s; then flushes the VAD and finalizes.
 * **Finalize**: cluster embeddings (cosine agglomerative, threshold from the
-  probe), map clusters to UI names by duration-weighted vote, then choose each
-  segment's final speaker: confident single UI speaker (≥ 60 % coverage) →
-  that name (`ui`); else the cluster's name (`mixed`); else "Спикер N"
-  (`acoustic`); nothing at all → "Неизвестный" (`none`). Merge adjacent
-  same-speaker segments only in renderings, not in `segments`. Write
+  probe), map clusters to UI names by duration-weighted vote (≥ 52 % coverage
+  with a ≥ 10-point lead; the stricter 60 % rule remains for direct UI labels),
+  then choose each segment's final speaker. In `ui+acoustic`, also compare a
+  segment to voice prototypes built only from this meeting's clean UI-labelled
+  turns (cosine ≥ 0.62 with ≥ 0.10 lead); prototypes are ephemeral and never
+  reused across meetings. Bridge a short low-confidence segment when the
+  resolved identities on both sides agree within 3.5 s, using confident UI,
+  cluster, or meeting-local voice evidence. A ≤ 2 s fragment can also continue
+  a resolved ≥ 8 s turn when contiguous and its meeting-local voice match still
+  favours that same person. Unsupported clusters remain one "Неизвестный"
+  (`none`) speaker rather than creating a new person for every short clip.
+  When no UI coverage exists for the meeting, keep acoustic labels (`Спикер N`).
+  Merge adjacent same-speaker segments only in renderings, not in `segments`. Write
   `transcript.json`, `transcript.md`, `transcript.txt`; delete `audio.pcm`
   unless `keepRawAudio`.
 * **Offline mode** (re-transcribe / import): decode `audio.ogg` with ffmpeg to

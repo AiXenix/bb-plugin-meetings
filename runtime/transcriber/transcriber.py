@@ -82,12 +82,22 @@ TIMELINE_KEEP_S = 120.0
 # Speaker attribution.
 DEFAULT_SPEAKER_LAG_MS = 700
 MIN_SPLIT_PIECE_S = 1.2
+UI_MIN_SPLIT_PIECE_S = 0.16  # preserve brief but explicit Telemost speaker turns
 SPLIT_SEARCH_S = 0.3
 # The cut for a UI speaker change is searched mostly BEFORE the reported change:
 # signals report a turn late (soft onsets, debounce), almost never early.
 SPLIT_SEARCH_BEFORE_S = 0.6
 SPLIT_SEARCH_AFTER_S = 0.3
 UI_CONFIDENT_COVERAGE = 0.6
+UI_CLUSTER_VOTE_COVERAGE = 0.52
+UI_CLUSTER_VOTE_MARGIN = 0.10
+VOICE_IDENTITY_MIN_SIM = 0.62
+VOICE_IDENTITY_MIN_MARGIN = 0.10
+CONTEXT_MAX_GAP_S = 3.5
+CONTINUATION_MIN_PREV_S = 8.0
+CONTINUATION_MAX_GAP_S = 0.12
+CONTINUATION_MIN_SIM = 0.35
+CONTINUATION_MIN_MARGIN = 0.02
 IMPURE_SHARE = 0.3
 
 # Speaker embeddings + clustering.
@@ -552,6 +562,29 @@ def top_speaker(cov):
     return name, cov[name]
 
 
+def confident_ui_vote(cov):
+    """Return a useful UI identity only when coverage leads by a clear margin."""
+    name, share = top_speaker(cov)
+    if name is None:
+        return None
+    runner_up = max((value for other, value in cov.items() if other != name), default=0.0)
+    if share >= UI_CLUSTER_VOTE_COVERAGE and share - runner_up >= UI_CLUSTER_VOTE_MARGIN:
+        return name
+    return None
+
+
+def confident_voice_identity(similarities, duration):
+    """Identify a speaker from this meeting's clean UI-labelled voice anchors."""
+    if duration < MIN_EMBED_S or not similarities:
+        return None
+    ranked = sorted(similarities.items(), key=lambda item: (-item[1], item[0]))
+    name, score = ranked[0]
+    runner_up = ranked[1][1] if len(ranked) > 1 else 0.0
+    if score >= VOICE_IDENTITY_MIN_SIM and score - runner_up >= VOICE_IDENTITY_MIN_MARGIN:
+        return name
+    return None
+
+
 def ui_runs(timeline, rec_start_ms, a, b):
     """Dominant UI speaker runs [[name, start, end]] (audio seconds) covering [a, b].
 
@@ -624,22 +657,81 @@ def merge_short_runs(runs, min_len):
     return runs
 
 
+def merge_short_ui_runs(runs):
+    """Drop UI flicker, but retain a brief speaker run next to a stable turn.
+
+    A short middle run returning to the same speaker on both sides is an
+    indicator flicker/interjection and is folded back. A run with a different
+    identity from its stable neighbour(s) is preserved down to
+    UI_MIN_SPLIT_PIECE_S; the old generic duration merge hid real hand-offs.
+    """
+    runs = [list(r) for r in runs]
+    while len(runs) > 1:
+        lengths = [e - s for _, s, e in runs]
+        short = [i for i, length in enumerate(lengths) if length < MIN_SPLIT_PIECE_S]
+        if not short:
+            break
+        mergeable = []
+        for i in short:
+            prev_same = i > 0 and runs[i - 1][0] == runs[i][0]
+            next_same = i + 1 < len(runs) and runs[i + 1][0] == runs[i][0]
+            prev_next_same = (i > 0 and i + 1 < len(runs)
+                              and runs[i - 1][0] == runs[i + 1][0])
+            if lengths[i] < UI_MIN_SPLIT_PIECE_S or prev_same or next_same or prev_next_same:
+                mergeable.append(i)
+        # A brief isolated speaker next to a stable different turn is kept.
+        if not mergeable:
+            break
+        i = min(mergeable, key=lambda k: lengths[k])
+        if i == 0:
+            j = 1
+        elif i == len(runs) - 1:
+            j = i - 1
+        else:
+            j = i - 1 if lengths[i - 1] >= lengths[i + 1] else i + 1
+        if j < i:
+            runs[j][2] = runs[i][2]
+        else:
+            runs[j][1] = runs[i][1]
+        del runs[i]
+        # Coalesce adjacent runs with the same speaker after absorption.
+        merged = []
+        for run in runs:
+            if merged and merged[-1][0] == run[0]:
+                merged[-1][2] = run[2]
+            else:
+                merged.append(run)
+        runs = merged
+    return runs
+
+
 def ui_split_offsets(timeline, rec_start_ms, start_sample, x):
-    """Sample offsets inside x where the dominant UI speaker changes (both sides >= 1.2 s)."""
+    """Sample offsets inside x where a stable Telemost speaker turn changes."""
     n = len(x)
-    if n < 2 * MIN_SPLIT_PIECE_S * SAMPLE_RATE:
+    min_piece = int(UI_MIN_SPLIT_PIECE_S * SAMPLE_RATE)
+    if n < 2 * min_piece:
         return []
     a = start_sample / SAMPLE_RATE
-    runs = merge_short_runs(ui_runs(timeline, rec_start_ms, a, a + n / SAMPLE_RATE), MIN_SPLIT_PIECE_S)
+    runs = merge_short_ui_runs(ui_runs(timeline, rec_start_ms, a, a + n / SAMPLE_RATE))
     if len(runs) < 2:
         return []
     raw = [int(round((r[2] - a) * SAMPLE_RATE)) for r in runs[:-1]]
     energy = frame_energy(x)
-    min_piece = int(MIN_SPLIT_PIECE_S * SAMPLE_RATE)
     before, after = int(SPLIT_SEARCH_BEFORE_S * SAMPLE_RATE), int(SPLIT_SEARCH_AFTER_S * SAMPLE_RATE)
     cuts, prev = [], 0
     for k, c in enumerate(raw):
         nxt = raw[k + 1] if k + 1 < len(raw) else n
+        left_len, right_len = c - prev, nxt - c
+        short_side = min(left_len, right_len) / SAMPLE_RATE
+        if short_side < MIN_SPLIT_PIECE_S:
+            # With a short spoken fragment there is little room for a generic
+            # energy search; shifting hundreds of ms can swap words between
+            # speakers. Telemost indicators tend to lag, so search narrowly
+            # before the boundary and never beyond it.
+            before = int(min(SPLIT_SEARCH_BEFORE_S, max(0.03, short_side * 0.1)) * SAMPLE_RATE)
+            after = 0
+        else:
+            before, after = int(SPLIT_SEARCH_BEFORE_S * SAMPLE_RATE), int(SPLIT_SEARCH_AFTER_S * SAMPLE_RATE)
         lo, hi = max(c - before, prev + min_piece), min(c + after, nxt - min_piece)
         cut = quietest_sample(energy, lo, hi) if lo <= hi else c
         if prev < cut < n:
@@ -1022,14 +1114,17 @@ def ui_speaker(name):
     return f"ui:{name}", name, "ui"
 
 
-def decide_speakers(segments, coverages, own_clusters, mode):
+def decide_speakers(segments, coverages, own_clusters, mode, speaker_similarities=None):
     """Final (speakerKey, speaker, source) per segment (DESIGN §5).
 
     segments: [{start, end}] in time order; coverages: [{name: share}];
     own_clusters: cluster id per segment, None when it has no embedding.
     """
     n = len(segments)
+    if speaker_similarities is None:
+        speaker_similarities = [{} for _ in segments]
     dom = [top_speaker(c) for c in coverages]
+    ui_available = any(bool(c) for c in coverages)
     # Pieces without an embedding inherit the previous piece's cluster (or the first one).
     clusters, last = [], None
     for c in own_clusters:
@@ -1041,9 +1136,15 @@ def decide_speakers(segments, coverages, own_clusters, mode):
     names, impure = {}, set()
     if mode == "ui+acoustic":
         votes = collections.defaultdict(lambda: collections.defaultdict(float))
-        for seg, (name, share), c in zip(segments, dom, own_clusters):
-            if c is not None and name is not None and share >= UI_CONFIDENT_COVERAGE:
-                votes[c][name] += max(0.0, seg["end"] - seg["start"])
+        for seg, coverage, c in zip(segments, coverages, own_clusters):
+            if c is not None:
+                # A majority of ~52% can still be useful when it exceeds the
+                # runner-up by a meaningful margin. Keep this looser evidence
+                # for cluster naming only; per-segment direct UI attribution
+                # retains the stricter 60% threshold below.
+                vote_name = confident_ui_vote(coverage)
+                if vote_name:
+                    votes[c][vote_name] += max(0.0, seg["end"] - seg["start"])
         for c, v in votes.items():
             total = sum(v.values())
             ranked = sorted(v.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -1063,6 +1164,62 @@ def decide_speakers(segments, coverages, own_clusters, mode):
         return f"spk:{k}", f"Спикер {k}", "acoustic"
 
     unknown = (UNKNOWN_KEY, UNKNOWN_LABEL, "none")
+    # A brief indicator overlap can make one VAD piece ambiguous even though
+    # the same participant is confidently active immediately before and after.
+    # Bridge only short, contiguous pieces with weak UI evidence; do not let a
+    # one-off acoustic embedding invent another person in hybrid mode.
+    contextual = {}
+    continuations = {}
+    if mode == "ui+acoustic":
+        def resolved_identity(index):
+            name, share = dom[index]
+            if name and share >= UI_CONFIDENT_COVERAGE:
+                return name
+            cluster = clusters[index]
+            if cluster in names:
+                return names[cluster]
+            duration = max(0.0, segments[index]["end"] - segments[index]["start"])
+            return confident_voice_identity(speaker_similarities[index], duration)
+
+        for i in range(1, n - 1):
+            name, share = dom[i]
+            prev_identity = resolved_identity(i - 1)
+            next_identity = resolved_identity(i + 1)
+            seg, prev_seg, next_seg = segments[i], segments[i - 1], segments[i + 1]
+            duration = max(0.0, seg["end"] - seg["start"])
+            prev_gap = max(0.0, seg["start"] - prev_seg["end"])
+            next_gap = max(0.0, next_seg["start"] - seg["end"])
+            if (prev_identity and prev_identity == next_identity
+                    and share < UI_CONFIDENT_COVERAGE
+                    and duration <= 3.0
+                    and prev_gap <= CONTEXT_MAX_GAP_S and next_gap <= CONTEXT_MAX_GAP_S):
+                c = clusters[i]
+                if c not in names and c not in impure:
+                    contextual[i] = prev_identity
+
+        # Short fragments can finish a long turn without lighting the UI
+        # speaker tile. Keep that identity only when the audio is contiguous,
+        # the previous turn is long and resolved, and the current meeting-local
+        # voice match still favours that same person.
+        for i in range(1, n):
+            prev_seg, seg = segments[i - 1], segments[i]
+            prev_identity = resolved_identity(i - 1)
+            prev_duration = max(0.0, prev_seg["end"] - prev_seg["start"])
+            duration = max(0.0, seg["end"] - seg["start"])
+            gap = max(0.0, seg["start"] - prev_seg["end"])
+            _, share = dom[i]
+            c = clusters[i]
+            sims = speaker_similarities[i]
+            ranked = sorted(sims.items(), key=lambda item: (-item[1], item[0]))
+            if (prev_identity and prev_duration >= CONTINUATION_MIN_PREV_S
+                    and duration <= 2.0 and gap <= CONTINUATION_MAX_GAP_S
+                    and share < UI_CONFIDENT_COVERAGE and c not in impure
+                    and (c not in names or names[c] == prev_identity)
+                    and ranked and ranked[0][0] == prev_identity
+                    and ranked[0][1] >= CONTINUATION_MIN_SIM
+                    and ranked[0][1] - (ranked[1][1] if len(ranked) > 1 else 0.0)
+                    >= CONTINUATION_MIN_MARGIN):
+                continuations[i] = prev_identity
     out = []
     for i in range(n):
         name, share = dom[i]
@@ -1075,15 +1232,49 @@ def decide_speakers(segments, coverages, own_clusters, mode):
             out.append(ui_speaker(name))
         elif c is not None and c in names:
             out.append((f"ui:{names[c]}", names[c], "mixed"))
-        elif c is not None and c in impure and name:
+        elif c is not None and c in impure and name and share >= UI_CONFIDENT_COVERAGE:
             out.append(ui_speaker(name))
+        elif confident_voice_identity(speaker_similarities[i], max(0.0, segments[i]["end"] - segments[i]["start"])):
+            voice_name = confident_voice_identity(
+                speaker_similarities[i], max(0.0, segments[i]["end"] - segments[i]["start"]))
+            out.append((f"ui:{voice_name}", voice_name, "mixed"))
+        elif i in contextual:
+            inferred = contextual[i]
+            out.append((f"ui:{inferred}", inferred, "mixed"))
+        elif i in continuations:
+            inferred = continuations[i]
+            out.append((f"ui:{inferred}", inferred, "mixed"))
         elif c is not None:
-            out.append(acoustic(c))
+            out.append(acoustic(c) if not ui_available else unknown)
         elif name:
             out.append(ui_speaker(name))
         else:
             out.append(unknown)
     return out
+
+
+def meeting_voice_similarities(segments, coverages, embeddings):
+    """Compare turns only to confident, UI-labelled embeddings from this meeting."""
+    anchors = collections.defaultdict(list)
+    for segment, coverage in zip(segments, coverages):
+        name, share = top_speaker(coverage)
+        embedding = embeddings.get(segment["id"])
+        if name and share >= 0.8 and embedding is not None:
+            anchors[name].append(embedding)
+    prototypes = {
+        name: unit(np.mean(np.stack(vectors), axis=0))
+        for name, vectors in anchors.items()
+        if vectors
+    }
+    similarities = []
+    for segment in segments:
+        embedding = embeddings.get(segment["id"])
+        if embedding is None:
+            similarities.append({})
+        else:
+            similarities.append({name: float(embedding @ center)
+                                 for name, center in prototypes.items() if center is not None})
+    return similarities
 
 
 def speaker_summary(segments):
@@ -1606,6 +1797,9 @@ class Transcriber:
         offsets = []
         if self.effective_diarization != "acoustic":
             offsets = ui_split_offsets(self.timeline, self.rec_start, start, x)
+            if offsets:
+                log("UI speaker split at " + ", ".join(
+                    f"{(start + offset) / SAMPLE_RATE:.2f}s" for offset in offsets))
         bounds = [0] + offsets + [len(x)]
         for a, b in zip(bounds, bounds[1:]):
             sub = [a, b]
@@ -1667,6 +1861,7 @@ class Transcriber:
         coverages = [ui_coverage(timeline, self.rec_start, s["start"], s["end"]) for s in segments]
         mode = self.effective_diarization
         own_clusters = [None] * len(segments)
+        embs = {}
         if mode != "ui":
             embs = load_embeddings(self.paths["embeddings"], self.next_id)
             idx = [i for i, s in enumerate(segments) if s["id"] in embs]
@@ -1680,7 +1875,8 @@ class Transcriber:
                 log(f"clustering: {len(idx)} embeddings -> {int(labels.max()) + 1} cluster(s) at {threshold}")
             elif mode == "acoustic":
                 log("no speaker embeddings: all speakers unknown")
-        decisions = decide_speakers(segments, coverages, own_clusters, mode)
+        voice_similarities = meeting_voice_similarities(segments, coverages, embs) if mode == "ui+acoustic" else None
+        decisions = decide_speakers(segments, coverages, own_clusters, mode, voice_similarities)
         final = []
         for s, (key, label, source) in zip(segments, decisions):
             final.append({"id": s["id"], "start": s["start"], "end": s["end"], "speakerKey": key,
